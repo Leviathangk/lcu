@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,6 +11,7 @@ import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { UNSHOWN_ANSWER_MS } from '../hook-relay.mjs';
 import { MAX_IDLE_END_MS, mcpApprovalHint, parseIdleEndMs } from '../mcp.mjs';
 import { isolatedEnv } from './isolated-env.mjs';
+import { releaseTree } from './release-tree.mjs';
 
 const ADAPTERS = fileURLToPath(new URL('..', import.meta.url));
 const RUNTIME = pathToFileURL(fileURLToPath(new URL('../../lcu/runtime.mjs', import.meta.url))).href;
@@ -295,4 +296,89 @@ test('failed idle cleanup retries bounded times, blocks calls until cleared, and
   await waitFor(() => closing.events().length === 2);
   await new Promise(resolve => setTimeout(resolve, 250));
   assert.equal(closing.events().length, 2, 'armed retry timer must not fire after relay close');
+});
+
+// Synthetic section shaped like @oai/cua-repl's task-completion files; no upstream text.
+const SECTION = 'Completion rule.\n\nEmit ::browser-complete{title="done"} before replying.';
+
+/** Diagnostic log records the relay wrote under `directory`. */
+const diagnosticRecords = directory => existsSync(directory) ? readdirSync(directory).flatMap(name =>
+  readFileSync(join(directory, name), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line))) : [];
+const descriptionEvents = directory => diagnosticRecords(directory)
+  .filter(entry => entry.event.startsWith('tool_description'))
+  .map(({ event, tool, reason, before, after }) => ({ event, tool, reason, before, after }));
+
+test('lcu mcp lists js without the selected app\'s exact task-completion section', posix, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-mcp-strip-'));
+  const logs = join(directory, 'logs');
+  const { root, instructions } = releaseTree(directory, { server: FIXTURE, files: {
+    'task-completion.md': `${SECTION}\n`, 'task-completion-dot.md': 'Other ::browser-complete{title="dot"}\n',
+  } });
+  symlinkSync(ADAPTERS, join(root, 'adapters'));
+  const script = `import { cli } from ${JSON.stringify(RUNTIME)};
+    await cli(${JSON.stringify(root)}, ['mcp']);`;
+  const client = new Client({ name: 'plain-mcp-client', version: '1' }, {});
+  t.after(async () => {
+    await client.close().catch(() => {});
+    rmSync(directory, { recursive: true, force: true });
+  });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, stderr: 'pipe',
+    env: isolatedEnv(directory, {
+      LCU_FIXTURE_TASK_COMPLETION: join(instructions, 'task-completion.md'),
+      LCU_FIXTURE_JS_ONE_OF: '1',
+      LCU_DIAGNOSTIC_LOG: '1',
+      LCU_LOG_DIR: logs,
+    }),
+    args: ['--input-type=module', '-e', script],
+  }));
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map(tool => tool.name), ['js', 'js_reset']);
+  assert.equal(tools[0].description, 'Original JS description.');
+  assert.equal('oneOf' in tools[0].inputSchema, false);
+  assert.equal(tools[1].description, 'Original reset description.');
+  // Stripped once, when the original server started; listing again reads nothing and logs nothing.
+  await client.listTools();
+  assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_adapted', tool: 'js',
+    reason: 'browser_complete', before: Buffer.byteLength(`Original JS description.\n\n${SECTION}`),
+    after: Buffer.byteLength('Original JS description.') }]);
+  const written = readdirSync(logs).map(name => readFileSync(join(logs, name), 'utf8')).join('');
+  assert.equal(written.includes('Completion rule'), false);
+  assert.equal(written.includes('Original JS description'), false);
+});
+
+test('lcu mcp keeps the original js description when no exact section matches', posix, async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'lcu-mcp-keep-'));
+  const clients = [];
+  t.after(async () => {
+    await Promise.all(clients.map(client => client.close().catch(() => {})));
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const served = join(directory, 'served.md');
+  writeFileSync(served, `${SECTION}\n`);
+  const { root } = releaseTree(directory, { server: FIXTURE, files: {
+    'task-completion.md': `${SECTION.replace('before', 'after')}\n`,
+  } });
+  symlinkSync(ADAPTERS, join(root, 'adapters'));
+  const mcpUrl = pathToFileURL(join(ADAPTERS, 'mcp.mjs')).href;
+  for (const [name, script, reason] of [
+    ['release', `import { cli } from ${JSON.stringify(RUNTIME)};
+      await cli(${JSON.stringify(root)}, ['mcp']);`, 'task_completion_mismatch'],
+    ['other', `import { runMcpRelay } from ${JSON.stringify(mcpUrl)};
+      await runMcpRelay({ command: [${JSON.stringify(process.execPath)}, ${JSON.stringify(FIXTURE)}], cwd: process.cwd() });`,
+      'task_completion_unavailable'],
+  ]) {
+    const logs = join(directory, `logs-${name}`);
+    const client = new Client({ name: 'plain-mcp-client', version: '1' }, {});
+    clients.push(client);
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, stderr: 'pipe',
+      env: isolatedEnv(directory, { LCU_FIXTURE_TASK_COMPLETION: served, LCU_DIAGNOSTIC_LOG: '1', LCU_LOG_DIR: logs }),
+      args: ['--input-type=module', '-e', script],
+    }));
+    const { tools } = await client.listTools();
+    assert.equal(tools[0].description, `Original JS description.\n\n${SECTION}`);
+    assert.deepEqual(descriptionEvents(logs), [{ event: 'tool_description_unchanged', tool: 'js', reason,
+      before: undefined, after: undefined }]);
+  }
 });

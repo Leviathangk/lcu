@@ -1,7 +1,9 @@
 // `lcu mcp`: the stdio MCP server to register with any MCP client LCU has no adapter for (Amp, for one). It is the
 // hook relay without hooks, in front of the original server that bare `lcu` starts:
-// - It lists the original `js` and `js_reset` with any top-level oneOf/anyOf merged, which many clients reject, and
-//   puts the original instructions before the first call result, since many clients ignore server instructions.
+// - It lists the original `js` and `js_reset` with any top-level oneOf/anyOf merged, which many clients reject,
+//   lists `js` without `@oai/cua-repl`'s ChatGPT-only `::browser-complete` task-completion section
+//   (`stripBrowserComplete`), and puts the original instructions before the first call result, since many clients
+//   ignore server instructions.
 // - A native-app approval is shown as a form of the original request's choices when the client supports form
 //   elicitation. Otherwise the request is cancelled and the call result tells the model what to do: on macOS, run
 //   `lcu apps allow <App>` (Touch ID or password), retry, and offer `lcu apps revoke <App>` afterwards.
@@ -70,6 +72,9 @@ export function runMcpRelay({
   return runHookRelay({
     ...options, env, name: 'mcp', host: 'MCP client',
     hint: (app, lcu) => mcpApprovalHint(app, lcu, platform),
+    // Plain MCP clients cannot act on `::browser-complete` (only the ChatGPT desktop UI does), so `js` is listed
+    // without the selected app's exact task-completion section, as for Antigravity, Devin, Pi and Oh My Pi.
+    stripBrowserComplete: true,
     harness: relay => {
       const scheduleIdleFinish = (sessionId, delayMs, attempt = 0) => {
         if (closed) return;
